@@ -10,6 +10,17 @@ Session management:
   Each session holds the trimmed conversation history (max 20 messages)
   and the student's class.  For production scale, replace with Redis.
 
+Tenant awareness:
+  Each request may carry an X-Tenant-ID header identifying the caller.
+  The header value is resolved via tenant_service.get_tenant() to a tenant
+  config dict, which is then expanded into a full pipeline config via
+  config_loader.load_template().  Both tenant_id and config are injected
+  into the initial AgentState so any node can read them without needing
+  direct access to the request object.
+
+  When X-Tenant-ID is absent the system defaults to tenant "default", which
+  maps to the "education_v1" template — preserving full backward compatibility.
+
 Graph invocation:
   The router builds an initial AgentState from the request + session data,
   calls agent_graph.invoke(), and maps the final state back to the API
@@ -22,12 +33,15 @@ import time
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Header, Request, HTTPException
 from pydantic import BaseModel, Field
 from openai import RateLimitError, APIStatusError
 
 from app.agents.graph import agent_graph
 from app.guardrails import REFUSAL_RESPONSE
+from app.core.tenant_service import get_tenant
+from app.core.config_loader import load_template
+from app.observability.logger import log_query
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +68,18 @@ class AskRequest(BaseModel):
 # ── /ask endpoint ──────────────────────────────────────────────────────────────
 
 @router.post("/ask")
-async def ask(req: AskRequest, request: Request) -> dict:
+async def ask(
+    req: AskRequest,
+    request: Request,
+    x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
+) -> dict:
     session_id = req.session_id or str(uuid.uuid4())
+
+    # ── Tenant + pipeline config resolution ────────────────────────────────
+    tenant_id = (x_tenant_id or "").strip().lower() or "default"
+    logger.info("Resolved tenant_id=%s", tenant_id)
+    tenant    = get_tenant(tenant_id)
+    config    = load_template(tenant["template"])
 
     # ── Session bootstrap ──────────────────────────────────────────────────
     if session_id not in _sessions:
@@ -70,13 +94,24 @@ async def ask(req: AskRequest, request: Request) -> dict:
         session["student_class"] = req.student_class
 
     # ── Build initial graph state ──────────────────────────────────────────
+    # Only input fields are included.  All pipeline fields (blocked, route,
+    # context, answer, tool_result, model_used, etc.) are deliberately absent
+    # so that every LangGraph invocation starts with a completely clean slate.
+    #
+    # History is passed as a shallow copy so that appends made after this
+    # request completes never retroactively affect the snapshot the graph saw.
+    #
+    # tenant_id and config are injected here so any node can read them from
+    # state without needing access to the HTTP request object.
     initial_state = {
-        "question": req.question,
-        "history": session["history"],
+        "question":      req.question,
+        "history":       list(session["history"]),   # copy — not a reference
         "student_class": session["student_class"],
-        "subject": req.subject,
-        "session_id": session_id,
-        "start_time": time.time(),
+        "subject":       req.subject,
+        "session_id":    session_id,
+        "start_time":    time.time(),
+        "tenant_id":     tenant_id,
+        "config":        config,
     }
 
     # ── Invoke LangGraph ───────────────────────────────────────────────────
@@ -103,6 +138,12 @@ async def ask(req: AskRequest, request: Request) -> dict:
     blocked = final_state.get("blocked", False)
 
     if blocked:
+        log_query(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            user_query=req.question,
+            final_state=final_state,
+        )
         return {
             "structured_response": {
                 "answer": REFUSAL_RESPONSE,
@@ -115,7 +156,16 @@ async def ask(req: AskRequest, request: Request) -> dict:
             "used_retrieval": False,
             "latency_seconds": round(time.time() - initial_state["start_time"], 3),
             "session_id": session_id,
+            "tenant_id": tenant_id,
         }
+
+    # ── Observability — log after graph completes, before returning ────────
+    log_query(
+        tenant_id=tenant_id,
+        session_id=session_id,
+        user_query=req.question,
+        final_state=final_state,
+    )
 
     # Persist the completed turn to session history
     session["history"].append({"role": "user", "content": req.question})
@@ -135,10 +185,12 @@ async def ask(req: AskRequest, request: Request) -> dict:
         },
         "blocked": False,
         "used_retrieval": final_state.get("used_retrieval", False),
+        "used_tool": final_state.get("used_tool", False),
         "model_used": final_state.get("model_used", ""),
         "prompt_tokens": final_state.get("prompt_tokens", 0),
         "completion_tokens": final_state.get("completion_tokens", 0),
         "total_tokens": final_state.get("total_tokens", 0),
         "latency_seconds": final_state.get("latency_seconds", 0),
         "session_id": session_id,
+        "tenant_id": tenant_id,
     }

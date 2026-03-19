@@ -142,7 +142,7 @@ def is_query_allowed(
     client,
     guardrail_model: str,
     query: str,
-    history: list = [],
+    history: list | None = None,
     timeout: float = 10.0,
 ) -> tuple[bool, str]:
     """
@@ -151,6 +151,8 @@ def is_query_allowed(
     Raises RateLimitError so the caller can handle quota exhaustion.
     """
     try:
+        if history is None:
+            history = []
         context_hint = ""
         if history:
             recent = history[-4:]
