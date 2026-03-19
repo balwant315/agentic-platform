@@ -26,9 +26,17 @@ def embed_query(text: str) -> list[float]:
     return embed_text(text)
 
 
-def retrieve_chunks(query_embedding: list[float], top_k: int = 3) -> list[dict]:
+def retrieve_chunks(
+    query_embedding: list[float],
+    top_k: int = 3,
+    tenant_id: str | None = None,
+) -> list[dict]:
     """
     Retrieve the top_k most similar document chunks from pgvector.
+
+    tenant_id — when provided (and not "default"), limits results to chunks
+                belonging to that tenant.  None / "default" searches all chunks
+                (backward-compatible behaviour).
 
     Returns a list of dicts:
         [
@@ -41,6 +49,9 @@ def retrieve_chunks(query_embedding: list[float], top_k: int = 3) -> list[dict]:
             ...
         ]
     """
-    chunks = semantic_retrieve(query_embedding, top_k=top_k)
-    logger.debug("RAG: retrieved %d chunks (top_k=%d)", len(chunks), top_k)
+    chunks = semantic_retrieve(query_embedding, top_k=top_k, tenant_id=tenant_id)
+    logger.debug(
+        "RAG: retrieved %d chunks (top_k=%d tenant_id=%r)",
+        len(chunks), top_k, tenant_id,
+    )
     return chunks

@@ -80,8 +80,8 @@ def embed_batch(text_list):
 # RETRIEVAL
 # Accepts a precomputed embedding to avoid redundant API calls.
 # -----------------------------
-def semantic_retrieve(query_embedding: list, top_k: int = 3):
-    rows = search_similar(query_embedding, top_k)
+def semantic_retrieve(query_embedding: list, top_k: int = 3, tenant_id: str | None = None):
+    rows = search_similar(query_embedding, top_k, tenant_id=tenant_id)
 
     print("\n===== SIMILARITY DEBUG =====")
     for r in rows:

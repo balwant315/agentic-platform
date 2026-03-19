@@ -51,34 +51,34 @@ def _execute_with_retry(fn, retries=3, delay=1.0):
     raise last_err
 
 
-def insert_document(doc_id, title, source, created_by=None):
+def insert_document(doc_id, title, source, tenant_id, created_by=None):
     def _run():
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO documents (id, title, source, created_by, updated_by, created_on, updated_on)
-                    VALUES (%s, %s, %s, %s, %s, NOW(), NOW())
+                    INSERT INTO documents (id, title, source, tenant_id, created_by, updated_by, created_on, updated_on)
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
                     ON CONFLICT DO NOTHING
                     """,
-                    (doc_id, title, source, created_by, created_by),
+                    (doc_id, title, source, tenant_id, created_by, created_by),
                 )
                 conn.commit()
 
     _execute_with_retry(_run)
 
 
-def insert_chunk(chunk_id, document_id, content, embedding, created_by=None):
+def insert_chunk(chunk_id, document_id, content, embedding, tenant_id, created_by=None):
     def _run():
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO chunks (id, document_id, content, embedding, created_by, updated_by, created_on, updated_on)
-                    VALUES (%s, %s, %s, %s, %s, %s, NOW(), NOW())
+                    INSERT INTO chunks (id, document_id, content, embedding, tenant_id, created_by, updated_by, created_on, updated_on)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
                     ON CONFLICT DO NOTHING
                     """,
-                    (chunk_id, document_id, content, Vector(embedding), created_by, created_by),
+                    (chunk_id, document_id, content, Vector(embedding), tenant_id, created_by, created_by),
                 )
                 conn.commit()
 
@@ -141,7 +141,16 @@ def delete_document(doc_id: str):
     _execute_with_retry(_run)
 
 
-def search_similar(query_embedding, top_k=3):
+def search_similar(query_embedding, top_k=3, tenant_id: str | None = None):
+    """
+    Return the top_k most similar chunks ordered by cosine distance.
+
+    tenant_id is required. Raises ValueError if None or empty.
+    Every query is scoped to the given tenant — no cross-tenant access.
+    """
+    if not tenant_id:
+        raise ValueError("tenant_id is required")
+
     def _run():
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -150,10 +159,12 @@ def search_similar(query_embedding, top_k=3):
                     SELECT id, document_id, content,
                            embedding <=> %s AS distance
                     FROM chunks
+                    WHERE tenant_id = %s
                     ORDER BY embedding <=> %s
                     LIMIT %s
                     """,
-                    (Vector(query_embedding), Vector(query_embedding), top_k),
+                    (Vector(query_embedding), tenant_id,
+                     Vector(query_embedding), top_k),
                 )
                 return cur.fetchall()
 
